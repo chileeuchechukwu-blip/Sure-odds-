@@ -1,0 +1,219 @@
+import pandas as pd
+import streamlit as st
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+
+REQUIRED_COLS = ["date", "league", "home_team", "away_team", "home_goals", "away_goals"]
+
+
+def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Expects a DataFrame with columns:
+    ['date', 'league', 'home_team', 'away_team', 'home_goals', 'away_goals']
+    where 'date' is parseable as a datetime.
+    """
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.sort_values("date").reset_index(drop=True)
+
+    # Target: 'H' = Home win, 'D' = Draw, 'A' = Away win
+    def outcome(row):
+        if row["home_goals"] > row["away_goals"]:
+            return "H"
+        elif row["home_goals"] < row["away_goals"]:
+            return "A"
+        return "D"
+
+    df["result"] = df.apply(outcome, axis=1)
+
+    # Convert each match into two team-perspective rows to compute rolling form
+    home_rows = pd.DataFrame({
+        "date": df["date"],
+        "match_idx": df.index,
+        "league": df["league"],
+        "team": df["home_team"],
+        "gf": df["home_goals"],
+        "ga": df["away_goals"],
+        "pts": df["result"].map({"H": 3, "D": 1, "A": 0}),
+    })
+
+    away_rows = pd.DataFrame({
+        "date": df["date"],
+        "match_idx": df.index,
+        "league": df["league"],
+        "team": df["away_team"],
+        "gf": df["away_goals"],
+        "ga": df["home_goals"],
+        "pts": df["result"].map({"A": 3, "D": 1, "H": 0}),
+    })
+
+    team_log = pd.concat([home_rows, away_rows], ignore_index=True)
+    team_log = team_log.sort_values(["team", "date", "match_idx"])
+
+    # Shift by 1 so only past matches are included (last 5 games)
+    team_log["roll_gf5"] = (
+        team_log.groupby("team")["gf"]
+        .transform(lambda s: s.shift(1).rolling(5, min_periods=1).mean())
+    )
+    team_log["roll_ga5"] = (
+        team_log.groupby("team")["ga"]
+        .transform(lambda s: s.shift(1).rolling(5, min_periods=1).mean())
+    )
+    team_log["roll_pts5"] = (
+        team_log.groupby("team")["pts"]
+        .transform(lambda s: s.shift(1).rolling(5, min_periods=1).mean())
+    )
+
+    home_stats = team_log[team_log["match_idx"].isin(df.index)].merge(
+        df[["home_team"]].reset_index().rename(columns={"index": "match_idx", "home_team": "team"}),
+        on=["match_idx", "team"],
+    )[["match_idx", "roll_gf5", "roll_ga5", "roll_pts5"]].rename(columns={
+        "roll_gf5": "home_gf5",
+        "roll_ga5": "home_ga5",
+        "roll_pts5": "home_pts5",
+    })
+
+    away_stats = team_log[team_log["match_idx"].isin(df.index)].merge(
+        df[["away_team"]].reset_index().rename(columns={"index": "match_idx", "away_team": "team"}),
+        on=["match_idx", "team"],
+    )[["match_idx", "roll_gf5", "roll_ga5", "roll_pts5"]].rename(columns={
+        "roll_gf5": "away_gf5",
+        "roll_ga5": "away_ga5",
+        "roll_pts5": "away_pts5",
+    })
+
+    features = (
+        df.reset_index()
+        .rename(columns={"index": "match_idx"})
+        .merge(home_stats, on="match_idx", how="left")
+        .merge(away_stats, on="match_idx", how="left")
+        .dropna(subset=["home_gf5", "away_gf5"])
+    )
+    return features
+
+
+def train_model(df: pd.DataFrame):
+    data = prepare_features(df)
+    feature_cols = [
+        "league",
+        "home_gf5", "home_ga5", "home_pts5",
+        "away_gf5", "away_ga5", "away_pts5",
+    ]
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("league_ohe", OneHotEncoder(handle_unknown="ignore"), ["league"]),
+            ("num", "passthrough", [
+                "home_gf5", "home_ga5", "home_pts5",
+                "away_gf5", "away_ga5", "away_pts5",
+            ]),
+        ]
+    )
+
+    model = Pipeline([
+        ("prep", preprocessor),
+        ("clf", RandomForestClassifier(n_estimators=200, random_state=42)),
+    ])
+
+    # Time-based split (first 80% to train, latest 20% to test)
+    split = int(len(data) * 0.8)
+    X_train, y_train = data.iloc[:split][feature_cols], data.iloc[:split]["result"]
+    X_test, y_test = data.iloc[split:][feature_cols], data.iloc[split:]["result"]
+
+    model.fit(X_train, y_train)
+    acc = accuracy_score(y_test, model.predict(X_test))
+    return model, data, acc
+
+
+def latest_team_form(history_df: pd.DataFrame, team_name: str):
+    """Average goals for/against and points over the team's last 5 matches,
+    including the most recent one (training features exclude the current match,
+    but for a future fixture every played match is 'past')."""
+    d = history_df.copy()
+    d["date"] = pd.to_datetime(d["date"])
+    d = d.sort_values("date")
+
+    home = d[d["home_team"] == team_name]
+    away = d[d["away_team"] == team_name]
+
+    def pts(gf, ga):
+        return 3 if gf > ga else (1 if gf == ga else 0)
+
+    rows = [(r.date, r.home_goals, r.away_goals) for r in home.itertuples()]
+    rows += [(r.date, r.away_goals, r.home_goals) for r in away.itertuples()]
+    if not rows:
+        return 1.2, 1.2, 1.0  # neutral defaults for unseen teams
+    rows.sort(key=lambda x: x[0])
+    last5 = rows[-5:]
+    gf = sum(r[1] for r in last5) / len(last5)
+    ga = sum(r[2] for r in last5) / len(last5)
+    p = sum(pts(r[1], r[2]) for r in last5) / len(last5)
+    return float(gf), float(ga), float(p)
+
+
+def predict_match(model, history_df: pd.DataFrame, league: str, home_team: str, away_team: str):
+    h_gf, h_ga, h_pts = latest_team_form(history_df, home_team)
+    a_gf, a_ga, a_pts = latest_team_form(history_df, away_team)
+
+    row = pd.DataFrame([{
+        "league": league,
+        "home_gf5": h_gf,
+        "home_ga5": h_ga,
+        "home_pts5": h_pts,
+        "away_gf5": a_gf,
+        "away_ga5": a_ga,
+        "away_pts5": a_pts,
+    }])
+
+    probs = model.predict_proba(row)[0]
+    return dict(zip(model.classes_, probs))
+
+
+@st.cache_resource(show_spinner="Training model...")
+def cached_train(df: pd.DataFrame):
+    return train_model(df)
+
+
+# --- Streamlit App UI ---
+st.set_page_config(page_title="Football Match Predictor", page_icon="⚽")
+st.title("⚽ Multi-League Football Predictor")
+
+uploaded = st.file_uploader(
+    "Upload match history CSV (date, league, home_team, away_team, home_goals, away_goals)",
+    type="csv",
+)
+
+if uploaded is not None:
+    df = pd.read_csv(uploaded)
+
+    missing = [c for c in REQUIRED_COLS if c not in df.columns]
+    if missing:
+        st.error(f"Missing columns: {', '.join(missing)}")
+        st.stop()
+
+    if len(df) < 50:
+        st.warning("Very little data; predictions will be unreliable. Use at least a few hundred matches.")
+
+    model, prepared, acc = cached_train(df)
+    st.caption(f"Holdout accuracy: {acc:.1%}")
+
+    leagues = sorted(df["league"].dropna().unique().tolist())
+    selected_league = st.selectbox("Select League", leagues)
+
+    league_df = df[df["league"] == selected_league]
+    teams = sorted(set(league_df["home_team"]).union(set(league_df["away_team"])))
+
+    col1, col2 = st.columns(2)
+    home_team = col1.selectbox("Home Team", teams)
+    away_options = [t for t in teams if t != home_team]
+    away_team = col2.selectbox("Away Team", away_options)
+
+    if st.button("Predict Match"):
+        probs = predict_match(model, df, selected_league, home_team, away_team)
+        st.subheader("Outcome Probabilities")
+        st.write(f"**{home_team} Win (H):** {probs.get('H', 0):.1%}")
+        st.write(f"**Draw (D):** {probs.get('D', 0):.1%}")
+        st.write(f"**{away_team} Win (A):** {probs.get('A', 0):.1%}")
